@@ -7,6 +7,7 @@ import {
   setRuntimeConfigSnapshot,
 } from "../../config/runtime-snapshot.js";
 import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
+import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
 import { cleanupSessionStateForTest } from "../../test-utils/session-state-cleanup.js";
 import { prepareSystemAgentRunAdmission } from "../admitted-run-context.js";
 import { withContextHandoff } from "../harness/context-handoff.js";
@@ -91,6 +92,58 @@ describe("Claude session gaps after a reset", () => {
       }
     },
   );
+
+  it("reseeds a fresh Claude session with the scheduler notice as quoted user data", async () => {
+    const { target, params, manager } = await createSession();
+    const mirror = {
+      openclawDeliveryMirror: { kind: "plugin-notice", pluginId: "cron", type: "system-notice" },
+    };
+    for (const [text, timestamp, marker] of [
+      ["OLDER_PAUSED_JOB was paused.", 500, mirror],
+      [
+        "UNRELATED_PLUGIN_NOTICE",
+        700,
+        { openclawDeliveryMirror: { kind: "plugin-notice", pluginId: "other", type: "notice" } },
+      ],
+      ["PAUSED_FLEET_JOB was paused.", 1_000, mirror],
+    ] as const) {
+      await manager.appendMessageAsync({
+        ...buildAssistantMessage({
+          model: { api: "openclaw-transcript", provider: "openclaw", id: "delivery-mirror" },
+          content: [{ type: "text", text }],
+          stopReason: "stop",
+          usage: buildUsageWithNoCost({}),
+        }),
+        timestamp,
+        ...marker,
+      });
+    }
+    const context = await loadCliSessionPromptContext({
+      ...params,
+      userTurnTranscriptRecorder: createUserTurnTranscriptRecorder({
+        target: { ...target, sessionEntry: undefined },
+        input: { text: "Fix it", timestamp: 2_000 },
+        updateMode: "none",
+      }),
+      sessionKey: target.sessionKey,
+      provider: "claude-cli",
+      contextTokens: 200_000,
+      allowRawTranscriptReseed: true,
+      rawTranscriptReseedReason: "missing-transcript",
+    });
+    const input = await prepareCliSessionHistoryInput({
+      messages: context.reseedMessages,
+      prompt: "Fix it",
+      maxHistoryChars: 64_000,
+      workspaceDir: path.dirname(target.storePath),
+      config: {},
+    });
+    const prompt = input?.openClawHistoryPrompt ?? "";
+    expect(prompt.split("PAUSED_FLEET_JOB")).toHaveLength(2);
+    expect(prompt).toMatch(/User: Scheduler notice shown to the user[^\n]*source: cron/);
+    expect(prompt).not.toContain("Assistant: PAUSED_FLEET_JOB");
+    expect(prompt).not.toMatch(/OLDER_PAUSED_JOB|UNRELATED_PLUGIN_NOTICE/);
+  });
 
   it.each([true, false])(
     "keeps a switch view on a later fresh Claude session only when it was recorded (%s)",

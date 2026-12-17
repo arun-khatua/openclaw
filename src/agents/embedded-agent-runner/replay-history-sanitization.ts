@@ -18,6 +18,7 @@ import { freezeJsonSnapshot } from "../../shared/immutable-data.js";
 import {
   isOpenClawAutomationResultMessage,
   isExcludedFromModelReplay,
+  projectTranscriptForModel,
 } from "../../shared/transcript-only-openclaw-assistant.js";
 import { stripStaleAssistantUsageBeforeLatestCompaction } from "../compaction-usage.js";
 import type { sanitizeSessionMessagesImages } from "../embedded-agent-helpers/images.js";
@@ -156,9 +157,6 @@ function isBareDeliveryMirrorCandidate(next: AssistantReplayMessage): boolean {
 function normalizeAssistantReplayMessage(
   message: AssistantReplayMessage,
 ): AssistantReplayMessage | null {
-  if (isExcludedFromModelReplay(message)) {
-    return null;
-  }
   if (
     isStreamErrorFallbackContent(message.content) &&
     (message.stopReason === "error" ||
@@ -300,7 +298,7 @@ export function createReplayAnswerPredicate(
     if (failed && resolveFailedAssistantReplay(message, { pairingAware: true }) === "drop") {
       return false;
     }
-    const normalized = normalizeReplayMessage(message);
+    const normalized = isExcludedFromModelReplay(message) ? null : normalizeReplayMessage(message);
     if (!normalized || normalized.role !== "assistant") {
       return (
         (!failed &&
@@ -318,7 +316,11 @@ export function createReplayAnswerPredicate(
   };
 }
 
-export function normalizeAssistantReplayContent(messages: AgentMessage[]): AgentMessage[] {
+export function normalizeAssistantReplayContent(
+  transcript: AgentMessage[],
+  currentTurn?: AgentMessage,
+): AgentMessage[] {
+  const messages = projectTranscriptForModel(transcript, currentTurn);
   let completed: ReturnType<typeof createCompletedToolCallPredicate> | undefined;
   const sequence = normalizeReplaySequence<AgentMessage, AssistantReplayMessage["content"][number]>(
     messages,
@@ -598,7 +600,7 @@ export async function sanitizeGenericReplayHistory(
 ): Promise<AgentMessage[]> {
   const { policy } = params;
   return sanitizeGenericReplayWithAdapter(params, {
-    normalize: normalizeAssistantReplayContent,
+    normalize: (messages) => normalizeAssistantReplayContent(messages, params.currentTurn),
     images: (messages) =>
       sanitizers.sanitizeSessionMessagesImages(messages, "session:history", {
         sanitizeMode: policy.sanitizeMode,

@@ -90,6 +90,7 @@ function createProviderReplayPluginParams(params: ProviderReplayHookParams & { p
  */
 export async function projectGenericReplayHistory(params: {
   messages: AgentMessage[];
+  currentTurn?: AgentMessage;
   provider?: string;
   modelApi?: string | null;
   policy: TranscriptPolicy;
@@ -106,6 +107,7 @@ export async function projectGenericReplayHistory(params: {
   const projected = await sanitizeGenericReplayHistory(
     {
       messages,
+      currentTurn: params.currentTurn,
       allowedToolNames: params.allowedToolNames,
       policy,
       imageLimits: resolveImageSanitizationLimits(params.config),
@@ -135,6 +137,7 @@ export async function projectGenericReplayHistory(params: {
 export async function sanitizeSessionHistory(
   params: ProviderReplayHookParams & {
     messages: AgentMessage[];
+    currentTurn?: AgentMessage;
     allowedToolNames?: Iterable<string>;
     sessionManager: SessionManager;
     sessionId: string;
@@ -163,6 +166,7 @@ export async function sanitizeSessionHistory(
     : snapshotState.latestSwitchTimestamp;
   const projected = await projectGenericReplayHistory({
     messages: params.messages,
+    currentTurn: params.currentTurn,
     provider: params.provider,
     modelApi: params.modelApi,
     policy,

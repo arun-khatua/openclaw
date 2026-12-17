@@ -261,3 +261,87 @@ it("preserves unseen Claude exchanges and bounds", async ({ onTestFinished }) =>
     expect(hiddenFork ?? "").not.toContain("Guidance for background maintenance");
   }
 });
+
+it("replays the scheduler notice before the user's reply as quoted data", async ({
+  onTestFinished,
+}) => {
+  const dirs = useSessionStoreTempDirs(onTestFinished, "openclaw-cli-notice-");
+  onTestFinished(clearRuntimeConfigSnapshot);
+  setRuntimeConfigSnapshot({});
+  const dir = dirs.make();
+  const target = {
+    agentId: "main",
+    sessionId: "notice",
+    sessionKey: "agent:main:notice",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(target, { sessionId: target.sessionId, updatedAt: 1 });
+  const admission = prepareSystemAgentRunAdmission({}, "notice", "main", "history-test");
+  onTestFinished(() => admission.close());
+  const append = (tick: number, message: unknown) =>
+    appendTranscriptMessage(target, { eventId: `message-${tick}`, now: tick * 1000, message });
+  const assistant = (provider: string, model: string, text: string) =>
+    buildAssistantMessage({
+      model: { api: "cli", provider, id: model },
+      content: [{ type: "text", text }],
+      stopReason: "stop",
+      usage: buildUsageWithNoCost({}),
+    });
+  await append(1, makeUserMessage("Keep the fleet healthy.", 1_000));
+  await append(2, {
+    ...assistant("claude-cli", "test-model", "Watching it."),
+    __openclaw: {
+      runId: "run-0",
+      importedFrom: "claude-cli",
+      cliSessionId: "native-session",
+      externalId: "run-0",
+    },
+  });
+  await append(3, {
+    ...assistant("openclaw", "delivery-mirror", "PAUSED_FLEET_JOB"),
+    openclawDeliveryMirror: {
+      kind: "plugin-notice",
+      pluginId: "cron",
+      type: "system-notice",
+      data: {},
+    },
+  });
+  const fixIt = await append(4, makeUserMessage("Fix it", 4_000));
+  await append(5, assistant("openai", "gpt", "Which job?"));
+
+  const { resumeContext } = await loadCliSessionPromptContext({
+    ...target,
+    admittedRunContext: await admission.admit("embedded"),
+    runId: "notice",
+    sessionTarget: target,
+    provider: "claude-cli",
+    nativeSessionId: "native-session",
+  });
+  const notice = resumeContext?.indexOf("Scheduler notice shown to the user") ?? -1;
+  expect(notice).toBeGreaterThan(-1);
+  expect(resumeContext?.indexOf("PAUSED_FLEET_JOB")).toBeGreaterThan(notice);
+  expect(resumeContext?.indexOf("Fix it")).toBeGreaterThan(
+    resumeContext?.indexOf("PAUSED_FLEET_JOB") ?? -1,
+  );
+  expect(resumeContext).not.toContain('"role":"assistant","content":"PAUSED_FLEET_JOB"');
+
+  const fork = await loadCliSessionPromptContext({
+    ...target,
+    admittedRunContext: await admission.admit("embedded"),
+    runId: "notice-fork",
+    sessionTarget: target,
+    provider: "claude-cli",
+    nativeSessionId: "native-session",
+    forkRequesterUserEntryId: fixIt.messageId,
+    cliSessionBinding: {
+      sessionId: "native-session",
+      resumeCheckpointId: "run-0",
+      forkNextResume: true,
+    },
+  });
+  const forked = fork.resumeContext ?? "";
+  const forkedNotice = forked.indexOf("Scheduler notice shown to the user");
+  expect(forkedNotice, forked).toBeGreaterThan(-1);
+  expect(forked.indexOf("Fix it")).toBeGreaterThan(forkedNotice);
+  expect(forked).not.toContain("Which job?");
+});

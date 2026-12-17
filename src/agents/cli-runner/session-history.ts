@@ -39,8 +39,11 @@ import {
 } from "../../sessions/input-provenance.js";
 import type { UserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.types.js";
 import {
+  classifyTranscriptForModel,
   isExcludedFromModelReplay,
+  projectTranscriptForModel,
   STOPPED_PARTIAL_MODEL_TAG,
+  type TranscriptModelRow,
 } from "../../shared/transcript-only-openclaw-assistant.js";
 import {
   resolveAdmittedRunActiveAssertion,
@@ -562,11 +565,21 @@ function renderCliPreservedTurns(
   replies: CliReply[],
   params: Parameters<typeof loadCliSessionPromptContext>[0],
   copiedOpening: boolean,
+  currentTurn: unknown,
 ) {
   const binding = params.nativeSessionId ? params.cliSessionBinding : undefined;
   const cursor = binding?.transcriptCursor;
   const currentUserEntryId = params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.entryId;
-  const eligible = new Set(Array.from(iterateSessionContextEntries(entries), ({ entry }) => entry));
+  const contextPath = Array.from(iterateSessionContextEntries(entries), ({ entry }) => entry);
+  const eligible = new Set(contextPath);
+  const modelRows = classifyTranscriptForModel(
+    contextPath.map((entry) => (entry.type === "message" ? entry.message : undefined)),
+    currentTurn,
+  );
+  const modelRowByEntry = new Map<SessionEntry, TranscriptModelRow>(
+    contextPath.map((entry, index) => [entry, modelRows[index]!]),
+  );
+  const modelRow = (entry: SessionEntry) => modelRowByEntry.get(entry);
   const background = new Set(
     replies.filter((reply) => reply.kind === "background").map((reply) => entries[reply.index]),
   );
@@ -583,14 +596,15 @@ function renderCliPreservedTurns(
     ) {
       return undefined;
     }
-    const { message } = entry;
+    const row = modelRow(entry);
     if (
-      (message.role !== "user" && message.role !== "assistant") ||
-      isExcludedFromModelReplay(message) ||
-      (cursor && matchCliTranscriptRun(message, cursor.runId) !== undefined)
+      (entry.message.role !== "user" && entry.message.role !== "assistant") ||
+      row === "omit" ||
+      (cursor && matchCliTranscriptRun(entry.message, cursor.runId) !== undefined)
     ) {
       return undefined;
     }
+    const message = typeof row === "object" ? row : entry.message;
     const provenance = normalizeInputProvenance(
       "provenance" in message ? message.provenance : undefined,
     );
@@ -638,6 +652,7 @@ function renderCliPreservedTurns(
         replies.findLast((reply) => reply.kind === "ordinary")?.index,
         eligible,
         isRequesterInput,
+        modelRow,
       );
   const turns = candidates.flatMap((entry) => {
     const turn = renderTurn(entry, isRequesterInput);
@@ -754,6 +769,8 @@ export async function loadCliSessionPromptContext(
   }
   assertActive?.();
   const { entries, manager } = await loadCliSessionBranch(params);
+  // The reply being prepared may not be in the transcript until the run is admitted.
+  const currentTurn = await params.userTurnTranscriptRecorder?.resolveMessage();
   assertActive?.();
   const replies = classifyCliReplies(entries, params.provider);
   const transcriptCursor =
@@ -807,7 +824,7 @@ export async function loadCliSessionPromptContext(
   const forkOpening = copiedOpening || anchoredOpening;
   const handoff =
     nativeHandoff || forkOpening
-      ? renderCliPreservedTurns(entries, replies, params, forkOpening)
+      ? renderCliPreservedTurns(entries, replies, params, forkOpening, currentTurn)
       : undefined;
   const media = handoff?.images ?? [];
   const loaded =
@@ -943,10 +960,11 @@ export async function loadCliSessionPromptContext(
       ...resume,
     };
   }
-  const history = projectPersistedSenderContext(historyMessages).filter(
+  const transcriptHistory = projectPersistedSenderContext(historyMessages).filter(
     (message) =>
       message.role === "user" || message.role === "assistant" || message.role === "toolResult",
   );
+  const history = [...projectTranscriptForModel(transcriptHistory, currentTurn)];
   const admittedKey = params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.idempotencyKey;
   const switched =
     params.switchRoute && params.sessionKey
